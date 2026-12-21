@@ -2,15 +2,24 @@
 
 import argparse
 import fcntl
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import (
+    parse_qsl,
+    urlencode,
+    urljoin,
+    urlparse,
+    urlunparse,
+)
 
 import requests
 from atproto import Client, client_utils, models
@@ -18,6 +27,8 @@ from atproto_client import exceptions as atproto_exceptions
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from PIL import Image
+
+import card_image
 
 try:
     import grapheme
@@ -56,6 +67,24 @@ MAX_POSTS_PER_RUN = 100
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 5  # seconds
 
+# 外部メディア取得の制限（OGP・サムネイル・アイコン）
+MEDIA_MAX_BYTES = 5_000_000
+MEDIA_MAX_REDIRECTS = 3
+MEDIA_CONNECT_TIMEOUT = 5
+MEDIA_READ_TIMEOUT = 20
+MEDIA_MAX_PIXELS = 40_000_000
+MEDIA_MAX_DIMENSION = 10_000
+MEDIA_RETRIES = 2
+MEDIA_RETRY_BASE_DELAY = 1.0
+MEDIA_RETRY_MAX_DELAY = 10.0
+
+# OGP取得の上限（巨大HTMLを読み切らない）
+OGP_MAX_BYTES = 2_000_000
+
+# OGP/カードの表示制限（Bluesky external embedは長大な文字列を想定しない）
+CARD_TITLE_MAX_GRAPHEMES = 120
+CARD_DESCRIPTION_MAX_GRAPHEMES = 300
+
 # ロック取得待機時間
 LOCK_TIMEOUT = 30  # seconds
 
@@ -72,6 +101,9 @@ USER_AGENT = (
 # Bluesky制限
 BSKY_MAX_TEXT_GRAPHEMES = 300
 BSKY_MAX_THUMBNAIL_BYTES = 1_000_000
+
+# リンクカード生成画像の最大サイズ
+CARD_IMAGE_MAX_BYTES = BSKY_MAX_THUMBNAIL_BYTES
 
 # 本文長マージン（プレフィックス計算などの揺らぎに対する保険）
 TEXT_LENGTH_MARGIN = 10
@@ -103,6 +135,90 @@ LIST_ID = os.getenv("X_LIST_ID")
 if not LIST_ID:
     print("ERROR: X_LIST_ID is not set.")
     sys.exit(1)
+
+
+# ============================================================
+# 診断ログ
+# ============================================================
+
+# 署名付きURL・認証付きURLのクエリに現れうるキー。
+# 値そのものは絶対にログへ出さない。
+_SECRET_QUERY_KEYS = frozenset({
+    "sig",
+    "signature",
+    "key",
+    "secret",
+    "auth",
+    "authorization",
+    "expires",
+    "expire",
+    "token",
+    "access_token",
+    "id_token",
+    "password",
+})
+
+
+def redact_url(url):
+    """
+    ログ出力用にURLから機密クエリ・フラグメントを除去する。
+
+    Xの投稿URLや画像URLはそのまま残し、署名付きURLの
+    X-Amz-Signature等だけを落とす。
+    """
+    if not url:
+        return ""
+
+    try:
+        parsed = urlparse(str(url))
+    except Exception:
+        return "<invalid-url>"
+
+    kept = []
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        lowered = key.lower()
+        if (
+            lowered in _SECRET_QUERY_KEYS
+            or lowered.startswith("x-amz-")
+            or "signature" in lowered
+            or "token" in lowered
+        ):
+            continue
+        kept.append((key, value))
+
+    return urlunparse(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            "",
+            urlencode(kept),
+            "",
+        )
+    )
+
+
+def log_event(event, **fields):
+    """
+    1行の key=value 形式で診断情報を出力する。
+
+    既存のprintベースのログ形式を維持し、過剰なログ基盤は導入しない。
+    URLは自動的にredactする。
+    """
+    parts = [f"event={event}"]
+
+    for key in sorted(fields):
+        value = fields[key]
+        if value is None:
+            continue
+
+        if key in ("url", "uri", "image_url", "final_url", "source_url"):
+            value = redact_url(value)
+
+        text = str(value).replace("\n", " ")[:300]
+        parts.append(f"{key}={text}")
+
+    print(" ".join(parts))
 
 
 # ============================================================
@@ -520,98 +636,467 @@ def get_x_post_url(post):
 
 
 # ============================================================
-# OGP取得
+# 外部HTTP取得（有界リトライ）
 # ============================================================
 
-def get_ogp(url):
+RETRYABLE_HTTP_STATUS = frozenset(
+    {408, 425, 429, 500, 502, 503, 504}
+)
 
-    print(
-        f"Fetching OGP: {url}"
+
+def _retry_after_seconds(response, attempt):
+    """
+    Retry-Afterを尊重しつつ、待機時間を上限内に丸める。
+    """
+    retry_after = None
+
+    headers = getattr(response, "headers", None)
+
+    if headers is not None:
+        try:
+            raw = headers.get("Retry-After")
+        except (AttributeError, TypeError):
+            raw = None
+
+        if raw:
+            try:
+                retry_after = float(raw)
+            except (TypeError, ValueError):
+                retry_after = None
+
+    if retry_after is None:
+        retry_after = MEDIA_RETRY_BASE_DELAY * (2 ** attempt)
+
+    return min(max(retry_after, 0.0), MEDIA_RETRY_MAX_DELAY)
+
+
+def _request_once_with_retry(
+    url,
+    *,
+    purpose,
+    max_retries,
+    timeout,
+    stream,
+    request_headers,
+):
+    """1 URL分のGET。リダイレクトは呼び出し側で検証しながら追う。"""
+    last_error = None
+
+    for attempt in range(max_retries + 1):
+
+        try:
+            response = requests.get(
+                url,
+                headers=request_headers,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=stream,
+            )
+        except requests.RequestException as e:
+            last_error = e
+            retryable = isinstance(
+                e, (requests.Timeout, requests.ConnectionError)
+            )
+
+            if retryable and attempt < max_retries:
+                delay = min(
+                    MEDIA_RETRY_BASE_DELAY * (2 ** attempt),
+                    MEDIA_RETRY_MAX_DELAY,
+                )
+                log_event(
+                    "http_retry",
+                    purpose=purpose,
+                    url=url,
+                    attempt=attempt + 1,
+                    delay=delay,
+                    error=format_error_for_log(e),
+                )
+                time.sleep(delay)
+                continue
+
+            raise
+
+        if (
+            response.status_code in RETRYABLE_HTTP_STATUS
+            and attempt < max_retries
+        ):
+            delay = _retry_after_seconds(response, attempt)
+            log_event(
+                "http_retry",
+                purpose=purpose,
+                url=url,
+                attempt=attempt + 1,
+                delay=delay,
+                http_status=response.status_code,
+            )
+            response.close()
+            time.sleep(delay)
+            continue
+
+        return response
+
+    if last_error is not None:
+        raise last_error
+
+    raise RuntimeError("HTTP request failed without a response")
+
+
+REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+def http_get_with_retry(
+    url,
+    *,
+    purpose,
+    max_retries=MEDIA_RETRIES,
+    timeout=None,
+    stream=False,
+    headers=None,
+):
+    """
+    外部URLを取得する。429/5xx/タイムアウト/接続エラーのみ有界リトライ。
+
+    403/404等はリトライしない。Retry-Afterは上限付きで尊重する。
+    リダイレクトは上限付きで手動追跡し、各ホップのURLを検証する
+    （SSRF対策）。
+    """
+    if timeout is None:
+        timeout = (MEDIA_CONNECT_TIMEOUT, MEDIA_READ_TIMEOUT)
+
+    request_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        request_headers.update(headers)
+
+    current_url = url
+
+    for hop in range(MEDIA_MAX_REDIRECTS + 1):
+
+        response = _request_once_with_retry(
+            current_url,
+            purpose=purpose,
+            max_retries=max_retries,
+            timeout=timeout,
+            stream=stream,
+            request_headers=request_headers,
+        )
+
+        status = getattr(response, "status_code", None)
+
+        if status not in REDIRECT_STATUS_CODES:
+            return response
+
+        if hop >= MEDIA_MAX_REDIRECTS:
+            response.close()
+            raise requests.TooManyRedirects(
+                f"Too many redirects for {redact_url(url)}"
+            )
+
+        headers_obj = getattr(response, "headers", {})
+        location = headers_obj.get("Location") or headers_obj.get("location")
+
+        if not location:
+            return response
+
+        next_url = urljoin(current_url, location)
+
+        if not is_safe_remote_url(next_url):
+            response.close()
+            raise requests.RequestException(
+                f"Unsafe redirect target: {redact_url(next_url)}"
+            )
+
+        log_event(
+            "http_redirect",
+            purpose=purpose,
+            url=current_url,
+            final_url=next_url,
+            hop=hop + 1,
+        )
+
+        response.close()
+        current_url = next_url
+
+    raise requests.TooManyRedirects(
+        f"Too many redirects for {redact_url(url)}"
     )
 
-    try:
 
-        response = requests.get(
+# ============================================================
+# URL安全性
+# ============================================================
+
+def _ip_is_private(ip):
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _host_is_private(host):
+    """
+    SSRF対策として、ローカル/プライベート宛のホストを拒否する。
+
+    名前解決できないホストは、実際のリクエストも失敗するため
+    ここでは拒否しない（テスト環境のダミーホストを許容する）。
+    """
+    lowered = (host or "").lower().strip("[]")
+
+    if not lowered:
+        return True
+
+    if (
+        lowered == "localhost"
+        or lowered.endswith((".localhost", ".local"))
+    ):
+        return True
+
+    try:
+        return _ip_is_private(ipaddress.ip_address(lowered))
+    except ValueError:
+        pass
+
+    try:
+        infos = socket.getaddrinfo(lowered, None)
+    except OSError:
+        return False
+
+    for info in infos:
+        address = info[4][0]
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if _ip_is_private(ip):
+            return True
+
+    return False
+
+
+def is_safe_remote_url(url):
+    """http(s)かつ公開ホストのみ許可する。認証情報付きURLは拒否。"""
+    try:
+        parsed = urlparse(str(url))
+    except (TypeError, ValueError):
+        return False
+
+    if parsed.scheme not in ("http", "https"):
+        return False
+
+    if parsed.username or parsed.password:
+        return False
+
+    if not parsed.hostname:
+        return False
+
+    return not _host_is_private(parsed.hostname)
+
+
+def is_probable_profile_icon_url(url):
+    """
+    XのプロフィールアイコンURLかを判定する。
+
+    プロフィールアイコンは単体のサムネイルとして採用しない
+    （独自カード内の構成要素としては利用可）。
+    """
+    parsed = urlparse(str(url or ""))
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+
+    if "profile_images" in path:
+        return True
+
+    return host.startswith("abs.twimg.com")
+
+
+# ============================================================
+# OGP取得（補助情報源）
+# ============================================================
+
+# これらは投稿固有のメタデータではない（Xの汎用シェル等）。
+GENERIC_OGP_TITLES = frozenset(
+    {"", "x", "twitter", "x (formerly twitter)"}
+)
+
+OGP_ERROR_TITLE_MARKERS = (
+    "log in",
+    "login",
+    "sign in",
+    "something went wrong",
+    "page not found",
+)
+
+
+def _meta_content(soup, name):
+    tag = soup.find("meta", attrs={"property": name})
+
+    if not tag:
+        tag = soup.find("meta", attrs={"name": name})
+
+    if not tag:
+        return ""
+
+    return (tag.get("content") or "").strip()
+
+
+def _declared_charset(content_type):
+    """Content-Typeヘッダに明示されたcharsetだけを返す。"""
+    match = re.search(
+        r"charset=[\"']?([A-Za-z0-9._-]+)",
+        content_type or "",
+        re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
+def _first_meta(soup, names):
+    """og:* → twitter:* → 汎用name の順で最初の非空メタ数据を返す。"""
+    for name in names:
+        value = _meta_content(soup, name)
+        if value:
+            return value
+    return ""
+
+
+def _post_id_from_url(url):
+    match = re.search(r"/status(?:es)?/(\d+)", url or "")
+    return match.group(1) if match else None
+
+
+def validate_ogp(ogp, requested_url):
+    """
+    OGPメタデータが投稿固有の有効な情報かを判定する。
+
+    Returns:
+        (is_valid, reason)
+    """
+    title = (ogp.get("title") or "").strip()
+    description = (ogp.get("description") or "").strip()
+    image = (ogp.get("image") or "").strip()
+    og_url = (ogp.get("url") or "").strip()
+
+    lowered = title.lower()
+
+    if lowered in GENERIC_OGP_TITLES:
+        return False, "generic_title"
+
+    if any(marker in lowered for marker in OGP_ERROR_TITLE_MARKERS):
+        return False, "error_page"
+
+    if not description and not image:
+        return False, "empty_metadata"
+
+    requested_id = _post_id_from_url(requested_url)
+    og_id = _post_id_from_url(og_url)
+
+    if requested_id and og_id and requested_id != og_id:
+        return False, "post_id_mismatch"
+
+    return True, "ok"
+
+
+def get_ogp(url):
+    """
+    OGPを取得する。
+
+    OGPは補助情報源であり、汎用HTML・空メタデータ・エラーページは
+    有効な投稿メタデータとして扱わない（Issue #22）。
+    """
+    log_event("ogp_fetch_start", url=url)
+
+    fallback = {
+        "title": "",
+        "description": "",
+        "image": "",
+        "url": "",
+        "valid": False,
+        "reason": "request_failed",
+    }
+
+    response = None
+
+    try:
+        response = http_get_with_retry(
             url,
-            headers={
-                "User-Agent": USER_AGENT
-            },
-            timeout=15,
-            allow_redirects=True,
+            purpose="ogp",
+            timeout=(MEDIA_CONNECT_TIMEOUT, 15),
+            stream=True,
         )
+
+        status = response.status_code
+        content_type = ""
+        try:
+            content_type = response.headers.get("Content-Type", "") or ""
+        except (AttributeError, TypeError):
+            content_type = ""
 
         response.raise_for_status()
 
+        body, read_status = _read_limited_body(response, OGP_MAX_BYTES)
+        response.close()
+
+        if body is None:
+            raise ValueError(f"OGP body unavailable: {read_status}")
+
+        # ヘッダが明示したcharsetのみをヒントにする。
+        # requestsの既定ISO-8859-1を渡すと<meta charset>より優先され、
+        # UTF-8ページが文字化けするため。
         soup = BeautifulSoup(
-            response.text,
-            "html.parser"
+            body,
+            "html.parser",
+            from_encoding=_declared_charset(content_type),
         )
 
-        def meta(name):
-
-            tag = soup.find(
-                "meta",
-                attrs={
-                    "property": name
-                }
-            )
-
-            if not tag:
-
-                tag = soup.find(
-                    "meta",
-                    attrs={
-                        "name": name
-                    }
-                )
-
-            if tag:
-                return tag.get(
-                    "content",
-                    ""
-                ).strip()
-
-            return ""
-
-        title = meta(
-            "og:title"
+        title = _first_meta(soup, ("og:title", "twitter:title"))
+        description = _first_meta(
+            soup,
+            ("og:description", "twitter:description", "description"),
         )
-
-        description = meta(
-            "og:description"
-        )
-
-        image = meta(
-            "og:image"
-        )
+        image = _first_meta(soup, ("og:image", "twitter:image"))
+        og_url = _first_meta(soup, ("og:url",))
 
         if not title and soup.title:
-            title = soup.title.get_text(
-                strip=True
-            )
+            title = soup.title.get_text(strip=True)
 
-        if not description:
-            description = meta(
-                "description"
-            )
-
-        return {
-            "title": title or url,
+        ogp = {
+            "title": title,
             "description": description,
             "image": image,
+            "url": og_url,
+            "valid": False,
+            "reason": "",
         }
 
-    except Exception as e:
+        valid, reason = validate_ogp(ogp, url)
+        ogp["valid"] = valid
+        ogp["reason"] = reason
 
-        print(
-            f"OGP failed: {e}"
+        log_event(
+            "ogp_result",
+            url=url,
+            http_status=status,
+            content_type=content_type,
+            final_url=getattr(response, "url", ""),
+            title=title[:80],
+            has_image=bool(image),
+            valid=valid,
+            reason=reason,
         )
 
-        return {
-            "title": url,
-            "description": "",
-            "image": None,
-        }
+        return ogp
+
+    except Exception as e:  # noqa: BLE001 - 解析失敗は投稿を止めない
+        if response is not None:
+            response.close()
+        log_event(
+            "ogp_failed",
+            url=url,
+            error=format_error_for_log(e),
+        )
+        return fallback
 
 
 # ============================================================
@@ -619,19 +1104,14 @@ def get_ogp(url):
 # ============================================================
 
 def get_media_image(post):
-
-    media = post.get(
-        "media"
-    ) or []
+    """最初の写真メディアURLを返す。"""
+    media = post.get("media") or []
 
     for item in media:
-
         if item.get("type") != "photo":
             continue
 
-        url = item.get(
-            "url"
-        )
+        url = item.get("url")
 
         if url:
             return url
@@ -639,20 +1119,49 @@ def get_media_image(post):
     return None
 
 
-def get_thumbnail_url(post, ogp):
+def get_media_preview_image(post):
+    """動画/GIFのポスター画像URLを返す。"""
+    media = post.get("media") or []
 
-    # OGP画像を優先
-    image = ogp.get(
-        "image"
-    )
+    for item in media:
+        if item.get("type") not in ("video", "animated_gif"):
+            continue
 
-    if image:
-        return image
+        url = item.get("posterUrl") or item.get("url")
 
-    # OGPが取れなければX画像
-    return get_media_image(
-        post
-    )
+        if url:
+            return url
+
+    return None
+
+
+def thumbnail_candidates(post, ogp):
+    """
+    サムネイル候補を優先順位順に返す。
+
+    1. 写真メディア
+    2. 動画/GIFのプレビュー
+    3. 投稿固有と確認できるOGPカード画像
+    """
+    seen = set()
+
+    for kind, url in (
+        ("x_photo", get_media_image(post)),
+        ("video_preview", get_media_preview_image(post)),
+        (
+            "ogp_card",
+            (ogp or {}).get("image")
+            if (ogp or {}).get("valid", True)
+            and not is_probable_profile_icon_url(
+                (ogp or {}).get("image")
+            )
+            else None
+        ),
+    ):
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        yield kind, url
 
 
 # ============================================================
@@ -807,20 +1316,31 @@ def _resize_image_to_limit(content, max_bytes):
         )
         return None, original_size
 
-    if img.mode in ("RGBA", "P", "LA"):
+    # JPEGで保存できないモード（CMYK/16bit等）もRGBへ寄せる
+    if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
+
+    def encode(image, quality):
+        try:
+            buf = BytesIO()
+            image.save(buf, format="JPEG", quality=quality, optimize=True)
+            return buf.getvalue()
+        except (OSError, ValueError) as e:
+            print(
+                f"Image encode failed during resize: "
+                f"{format_error_for_log(e)}"
+            )
+            return None
 
     # --- Phase 1: JPEG品質を段階的に下げてサイズ確認 ---
     for quality in (85, 75, 60, 45, 30):
-        buf = BytesIO()
-        img.save(buf, format="JPEG", quality=quality, optimize=True)
-        size = buf.tell()
-        if size <= max_bytes:
+        encoded = encode(img, quality)
+        if encoded is not None and len(encoded) <= max_bytes:
             print(
                 f"Image resized: JPEG quality={quality}, "
-                f"{size} bytes (limit: {max_bytes})"
+                f"{len(encoded)} bytes (limit: {max_bytes})"
             )
-            return buf.getvalue(), size
+            return encoded, len(encoded)
 
     # --- Phase 2: 寸法を段階的に縮小 ---
     w, h = img.size
@@ -828,25 +1348,22 @@ def _resize_image_to_limit(content, max_bytes):
         new_w = max(1, int(w * scale))
         new_h = max(1, int(h * scale))
         resized = img.resize((new_w, new_h), Image.LANCZOS)
-        buf = BytesIO()
-        resized.save(buf, format="JPEG", quality=60, optimize=True)
-        size = buf.tell()
-        if size <= max_bytes:
+        encoded = encode(resized, 60)
+        if encoded is not None and len(encoded) <= max_bytes:
             print(
                 f"Image resized: {new_w}x{new_h} "
                 f"(from {w}x{h}), JPEG quality=60, "
-                f"{size} bytes (limit: {max_bytes})"
+                f"{len(encoded)} bytes (limit: {max_bytes})"
             )
-            return buf.getvalue(), size
+            return encoded, len(encoded)
 
     # --- 全ての試行が失敗 ---
-    smallest_buf = BytesIO()
     smallest = img.resize(
         (max(1, int(w * 0.25)), max(1, int(h * 0.25))),
         Image.LANCZOS,
     )
-    smallest.save(smallest_buf, format="JPEG", quality=30, optimize=True)
-    final_size = smallest_buf.tell()
+    final = encode(smallest, 30)
+    final_size = len(final) if final is not None else original_size
 
     print(
         f"Image too large even after resize: "
@@ -857,75 +1374,484 @@ def _resize_image_to_limit(content, max_bytes):
     return None, final_size
 
 
-def download_thumbnail(thumbnail_url):
+def _response_content_type(response):
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return ""
+    try:
+        value = headers.get("Content-Type")
+    except (AttributeError, TypeError):
+        return ""
+    return value if isinstance(value, str) else ""
+
+
+def _response_final_url(response):
+    value = getattr(response, "url", "")
+    return value if isinstance(value, str) else ""
+
+
+def _read_limited_body(response, max_bytes):
     """
-    サムネイル画像をダウンロードし、Blueskyのサイズ制限を検証する。
+    レスポンス本文を上限付きで読み出す。
 
-    サイズ超過時はリサイズ・再エンコードを試み、
-    最終payloadサイズを実測して確認する。
+    実Responseではstreamingで読む。テスト用のダブル等、
+    iter_contentがbytesを返さない場合は .content にフォールバックする。
+    """
+    total = 0
+    chunks = []
 
-    戻り値は (content, status) のタプル:
+    try:
+        iterator = response.iter_content(chunk_size=64 * 1024)
+        for chunk in iterator:
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise TypeError("non-bytes chunk")
+            total += len(chunk)
+            if total > max_bytes:
+                return None, "too_large"
+            chunks.append(bytes(chunk))
+
+        if total == 0:
+            # streaming非対応のダブル（テスト等）や空ストリームでは
+            # 既に読み込み済みの .content を利用する。
+            # 実Responseで既にconsume済みの場合は RuntimeError になるため、
+            # 空ボディとして扱う。
+            try:
+                content = getattr(response, "content", None)
+            except RuntimeError:
+                return b"", "ok"
+
+            if isinstance(content, (bytes, bytearray)):
+                if len(content) > max_bytes:
+                    return None, "too_large"
+                return bytes(content), "ok"
+
+        return b"".join(chunks), "ok"
+    except RuntimeError:
+        # 既にconsume済みのストリーム等。空ボディとして安全に扱う。
+        return b"", "ok"
+    except TypeError:
+        try:
+            content = getattr(response, "content", None)
+        except RuntimeError:
+            return b"", "ok"
+        if not isinstance(content, (bytes, bytearray)):
+            return None, "invalid_body"
+        if len(content) > max_bytes:
+            return None, "too_large"
+        return bytes(content), "ok"
+
+
+def _validate_image_payload(content):
+    """
+    画像バイト列を検証する。
+
+    Returns:
+        (is_valid, reason, dimensions)
+    """
+    if not content:
+        return False, "empty", None
+
+    try:
+        with Image.open(BytesIO(content)) as image:
+            width, height = image.size
+
+            if width <= 0 or height <= 0:
+                return False, "invalid_dimensions", None
+
+            if (
+                width * height > MEDIA_MAX_PIXELS
+                or max(width, height) > MEDIA_MAX_DIMENSION
+            ):
+                return False, "too_many_pixels", (width, height)
+
+            image.verify()
+
+        # verify()の後は再度開いて実デコードまで確認する
+        with Image.open(BytesIO(content)) as image:
+            image.load()
+
+        return True, "ok", (width, height)
+
+    except Image.DecompressionBombError:
+        return False, "decompression_bomb", None
+    except Exception:  # noqa: BLE001 - 任意バイト列のデコード失敗を安全に扱う
+        return False, "decode_error", None
+
+
+def download_thumbnail(thumbnail_url, *, allow_profile_icon=False):
+    """
+    サムネイル画像を取得し、安全性・形式・サイズを検証する。
+
+    戻り値は (content, status):
 
     - content: 画像bytes（取得できない場合はNone）
     - status:  "ok" | "resized" | "too_large" | "failed" | "none"
 
-    サイズ超過・取得失敗時も例外を上げない
-    （サムネイルなしで投稿を継続する既存ポリシー）。
-
-    この関数は読み込みのみを行い、Blueskyへの書き込みは発生しないため、
-    Dry-runでもそのまま実行できる。
+    取得・検証の詳細は log_event で出力する。失敗しても例外は上げず、
+    サムネイルなしで投稿を継続する（既存ポリシー）。
     """
     if not thumbnail_url:
         return None, "none"
 
-    print(
-        f"Downloading thumbnail: "
-        f"{thumbnail_url}"
-    )
+    if not is_safe_remote_url(thumbnail_url):
+        log_event(
+            "thumbnail_rejected",
+            url=thumbnail_url,
+            reason="unsafe_url",
+        )
+        return None, "failed"
+
+    if (
+        not allow_profile_icon
+        and is_probable_profile_icon_url(thumbnail_url)
+    ):
+        log_event(
+            "thumbnail_rejected",
+            url=thumbnail_url,
+            reason="profile_icon",
+        )
+        return None, "failed"
+
+    response = None
 
     try:
-
-        response = requests.get(
+        response = http_get_with_retry(
             thumbnail_url,
-            headers={
-                "User-Agent": USER_AGENT
-            },
-            timeout=20,
+            purpose="thumbnail",
+            timeout=(MEDIA_CONNECT_TIMEOUT, MEDIA_READ_TIMEOUT),
+            stream=True,
         )
 
         response.raise_for_status()
 
     except requests.RequestException as e:
-
-        print(
-            f"Thumbnail processing failed "
-            f"(continuing without thumbnail): "
-            f"{format_error_for_log(e)}"
+        if response is not None:
+            response.close()
+        log_event(
+            "thumbnail_fetch_failed",
+            url=thumbnail_url,
+            error=format_error_for_log(e),
         )
-
         return None, "failed"
 
-    # 画像サイズチェック（Bluesky制限: 1MB）
-    image_size = len(response.content)
+    history = getattr(response, "history", []) or []
+    try:
+        redirect_count = len(history)
+    except TypeError:
+        redirect_count = 0
 
-    if image_size > BSKY_MAX_THUMBNAIL_BYTES:
-        print(
-            f"Thumbnail too large: {image_size} bytes "
-            f"(max {BSKY_MAX_THUMBNAIL_BYTES}), "
-            f"attempting resize..."
+    if redirect_count > MEDIA_MAX_REDIRECTS:
+        response.close()
+        log_event(
+            "thumbnail_rejected",
+            url=thumbnail_url,
+            reason="too_many_redirects",
+            redirects=redirect_count,
         )
+        return None, "failed"
 
-        resized, _final_size = _resize_image_to_limit(
-            response.content,
-            BSKY_MAX_THUMBNAIL_BYTES,
+    final_url = _response_final_url(response)
+    if final_url and not is_safe_remote_url(final_url):
+        response.close()
+        log_event(
+            "thumbnail_rejected",
+            url=thumbnail_url,
+            final_url=final_url,
+            reason="unsafe_redirect",
         )
+        return None, "failed"
 
+    content_type = _response_content_type(response)
+    lowered_type = content_type.lower()
+    if (
+        lowered_type.startswith("text/")
+        or "json" in lowered_type
+        or "xml" in lowered_type
+    ):
+        log_event(
+            "thumbnail_rejected",
+            url=thumbnail_url,
+            content_type=content_type,
+            reason="non_image_response",
+        )
+        response.close()
+        return None, "failed"
+
+    try:
+        content, read_status = _read_limited_body(
+            response,
+            MEDIA_MAX_BYTES,
+        )
+    except requests.RequestException as e:
+        response.close()
+        log_event(
+            "thumbnail_read_failed",
+            url=thumbnail_url,
+            error=format_error_for_log(e),
+        )
+        return None, "failed"
+
+    response.close()
+
+    if content is None:
+        log_event(
+            "thumbnail_rejected",
+            url=thumbnail_url,
+            reason=read_status,
+        )
+        return None, "failed"
+
+    valid, reason, dimensions = _validate_image_payload(content)
+
+    if len(content) > BSKY_MAX_THUMBNAIL_BYTES:
+        log_event(
+            "thumbnail_resize_start",
+            url=thumbnail_url,
+            bytes=len(content),
+            reason=reason,
+        )
+        try:
+            resized, final_size = _resize_image_to_limit(
+                content,
+                BSKY_MAX_THUMBNAIL_BYTES,
+            )
+        except Exception as e:  # noqa: BLE001 - 画像処理失敗は投稿を止めない
+            log_event(
+                "thumbnail_resize_failed",
+                url=thumbnail_url,
+                error=format_error_for_log(e),
+            )
+            return None, "too_large"
         if resized is not None:
+            log_event(
+                "thumbnail_result",
+                url=thumbnail_url,
+                status="resized",
+                bytes=final_size,
+                dimensions=dimensions,
+            )
             return resized, "resized"
 
+        log_event(
+            "thumbnail_result",
+            url=thumbnail_url,
+            status="too_large",
+            bytes=final_size,
+        )
         return None, "too_large"
 
-    return response.content, "ok"
+    if not valid:
+        log_event(
+            "thumbnail_rejected",
+            url=thumbnail_url,
+            content_type=content_type,
+            bytes=len(content),
+            reason=reason,
+        )
+        return None, "failed"
+
+    log_event(
+        "thumbnail_result",
+        url=thumbnail_url,
+        status="ok",
+        bytes=len(content),
+        content_type=content_type,
+        dimensions=dimensions,
+    )
+    return content, "ok"
+
+
+def build_card_metadata(post):
+    """
+    twitter-cliの構造化データからリンクカードのタイトル・説明を生成する。
+
+    OGPが取得できない場合でも、単なる "X" ではない投稿固有の
+    メタデータを返す（Issue #22）。
+    """
+    author = post.get("author") or {}
+
+    name = (author.get("name") or "").strip()
+    screen_name = (author.get("screenName") or "").strip()
+
+    if screen_name and name and name.lower() != screen_name.lower():
+        title = f"{name} (@{screen_name})"
+    elif screen_name:
+        title = f"@{screen_name}"
+    else:
+        title = name or "X post"
+
+    title = truncate_text_to_graphemes(
+        title,
+        CARD_TITLE_MAX_GRAPHEMES,
+    )
+
+    body = (post.get("text") or "").strip()
+
+    quoted = post.get("quotedTweet") or {}
+    quoted_text = (quoted.get("text") or "").strip()
+    if quoted_text:
+        quoted_author = (
+            (quoted.get("author") or {}).get("screenName") or ""
+        )
+        prefix = f"@{quoted_author}: " if quoted_author else ""
+        body = f"{body}\n\n引用 {prefix}{quoted_text}".strip()
+
+    description = truncate_text_to_graphemes(
+        body,
+        CARD_DESCRIPTION_MAX_GRAPHEMES,
+    )
+
+    return {
+        "title": title,
+        "description": description,
+        "uri": get_x_post_url(post) or "",
+    }
+
+
+def generate_card_thumbnail(post, icon_content=None):
+    """
+    投稿本文から独自サムネイルを生成する。
+
+    プロフィールアイコンは構成要素としてのみ利用し、
+    アイコン単体をサムネイルにはしない。
+    """
+    metadata = build_card_metadata(post)
+
+    created = (
+        post.get("createdAtISO")
+        or post.get("createdAt")
+        or ""
+    )
+    created = str(created).replace("T", " ")[:16]
+
+    footer_parts = [part for part in (created, "x.com") if part]
+    footer = " · ".join(footer_parts)
+
+    content = card_image.render_card(
+        card_image.CardContent(
+            title=metadata["title"],
+            body=metadata["description"],
+            footer=footer,
+            icon=icon_content,
+        )
+    )
+
+    if len(content) > CARD_IMAGE_MAX_BYTES:
+        resized, _size = _resize_image_to_limit(
+            content,
+            CARD_IMAGE_MAX_BYTES,
+        )
+        content = resized
+
+    valid, reason, dimensions = _validate_image_payload(content)
+    if not valid:
+        log_event(
+            "card_generation_invalid",
+            reason=reason,
+            dimensions=dimensions,
+        )
+        return None
+
+    return content
+
+
+class ThumbnailResult:
+    """選定されたサムネイルと、その由来・理由。"""
+
+    def __init__(self, content, status, kind, source_url=None, reason=""):
+        self.content = content
+        self.status = status
+        self.kind = kind
+        self.source_url = source_url
+        self.reason = reason
+
+
+def prepare_thumbnail(post, ogp):
+    """
+    サムネイル候補を優先順位順に検証し、最後に独自生成へフォールバックする。
+
+    優先順位:
+      1. 写真メディア
+      2. 動画/GIFプレビュー
+      3. 投稿固有のOGPカード画像
+      4. 投稿本文からの独自生成
+      5. なし
+    """
+    last_status = "none"
+
+    for kind, url in thumbnail_candidates(post, ogp):
+        content, status = download_thumbnail(url)
+        last_status = status
+        if content is not None:
+            log_event(
+                "thumbnail_selected",
+                kind=kind,
+                status=status,
+                url=url,
+                bytes=len(content),
+            )
+            return ThumbnailResult(content, status, kind, url)
+        log_event(
+            "thumbnail_candidate_rejected",
+            kind=kind,
+            url=url,
+            status=status,
+        )
+
+    icon_url = (post.get("author") or {}).get("profileImageUrl")
+    icon_content = None
+
+    if icon_url:
+        icon_content, icon_status = download_thumbnail(
+            icon_url,
+            allow_profile_icon=True,
+        )
+        log_event(
+            "profile_icon_fetch",
+            url=icon_url,
+            status=icon_status,
+            bytes=len(icon_content) if icon_content else 0,
+        )
+
+    try:
+        generated = generate_card_thumbnail(
+            post,
+            icon_content=icon_content,
+        )
+    except Exception as e:  # noqa: BLE001 - 生成失敗はサムネイルなしへ
+        log_event(
+            "card_generation_failed",
+            error=format_error_for_log(e),
+        )
+        generated = None
+
+    if generated is not None:
+        log_event(
+            "thumbnail_selected",
+            kind="generated",
+            status="generated",
+            bytes=len(generated),
+        )
+        return ThumbnailResult(
+            generated,
+            "generated",
+            "generated",
+            None,
+            "ogp_unusable" if not (ogp or {}).get("valid") else "no_media",
+        )
+
+    log_event(
+        "thumbnail_unavailable",
+        reason="all_candidates_failed",
+        last_status=last_status,
+    )
+    return ThumbnailResult(
+        None,
+        last_status if last_status != "none" else "failed",
+        "none",
+        None,
+        "all_candidates_failed",
+    )
 
 
 def create_external_embed(
@@ -935,81 +1861,79 @@ def create_external_embed(
     thumbnail_url,
     dry_run=False,
     thumbnail_status_out=None,
+    *,
+    metadata=None,
+    thumbnail=None,
 ):
-
     """
-    OGPカード用のembedを構築する。
+    リンクカード用のembedを構築する。
 
-    Dry-run時はblob upload（Blueskyへの書き込み操作）を行わない。
-    ただしサムネイルのダウンロードとサイズ検証は通常実行と同じく行い、
-    結果をthumbnail_status_out（list）に報告する。
+    thumbnail が渡された場合はその (content, status) を、
+    渡されない場合は従来通り thumbnail_url を取得して使用する
+    （後方互換）。
 
-    thumbnail_status_outが渡された場合、最終ステータス文字列
-    （"ok" / "too_large" / "failed" / "none" / "upload_failed"）を追加する。
+    Dry-run時はblob uploadを行わないが、取得・検証は通常実行と同じ。
     """
-
     thumb_blob = None
 
-    content, thumb_status = download_thumbnail(
-        thumbnail_url
-    )
+    if thumbnail is None:
+        content, thumb_status = download_thumbnail(thumbnail_url)
+    else:
+        content = thumbnail.content
+        thumb_status = thumbnail.status
 
     if content is not None:
-
         if dry_run:
-            status_label = thumb_status
             print(
                 f"[DRY-RUN] Thumbnail valid "
-                f"({len(content)} bytes, status={status_label}); "
+                f"({len(content)} bytes, status={thumb_status}); "
                 "blob upload skipped"
             )
         else:
             try:
-                upload = client.upload_blob(
-                    content
-                )
-
+                upload = client.upload_blob(content)
                 thumb_blob = upload.blob
 
-                print(
-                    "Thumbnail uploaded."
+                cid = ""
+                try:
+                    cid = upload.blob.ref.get("$link", "")
+                except (AttributeError, TypeError):
+                    cid = ""
+
+                log_event(
+                    "thumbnail_uploaded",
+                    bytes=len(content),
+                    cid=cid,
                 )
-
-            except Exception as e:
-
+            except Exception as e:  # noqa: BLE001 - 投稿は継続する
                 thumb_status = "upload_failed"
-
-                print(
-                    f"Thumbnail processing failed "
-                    f"(continuing without thumbnail): "
-                    f"{format_error_for_log(e)}"
+                log_event(
+                    "thumbnail_upload_failed",
+                    error=format_error_for_log(e),
                 )
 
     if thumbnail_status_out is not None:
         thumbnail_status_out.append(thumb_status)
 
-    external = (
-        models.AppBskyEmbedExternal
-        .External(
-            uri=url,
-            title=(
-                ogp.get("title")
-                or url
-            ),
-            description=(
-                ogp.get("description")
-                or ""
-            ),
-            thumb=thumb_blob,
-        )
+    if metadata is not None:
+        title = metadata.get("title") or url
+        if title.strip().lower() in GENERIC_OGP_TITLES:
+            title = url
+        description = metadata.get("description") or ""
+    else:
+        title = ogp.get("title") or url
+        if title.strip().lower() in GENERIC_OGP_TITLES:
+            title = url
+        description = ogp.get("description") or ""
+
+    external = models.AppBskyEmbedExternal.External(
+        uri=url,
+        title=title,
+        description=description,
+        thumb=thumb_blob,
     )
 
-    return (
-        models.AppBskyEmbedExternal
-        .Main(
-            external=external
-        )
-    )
+    return models.AppBskyEmbedExternal.Main(external=external)
 
 
 # ============================================================
@@ -1354,6 +2278,16 @@ def _is_known_permanent_payload_error(error_id, message):
     return False
 
 
+_URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>]+")
+
+
+def _redact_urls_in_text(text):
+    return _URL_IN_TEXT.sub(
+        lambda match: redact_url(match.group(0)),
+        str(text),
+    )
+
+
 def format_error_for_log(e):
     """
     例外を調査可能な1行ログへ整形する。
@@ -1379,10 +2313,10 @@ def format_error_for_log(e):
         if message:
             parts.append(f"api_message={str(message)[:200]}")
     else:
-        detail = str(e).strip()
+        detail = _redact_urls_in_text(e).strip()
 
         if detail:
-            parts.append(str(e)[:200])
+            parts.append(detail[:200])
 
     return " | ".join(parts)
 
@@ -1780,9 +2714,14 @@ class DryRunResult:
         return self.thumbnail_status == "resized"
 
     @property
+    def thumbnail_generated(self):
+        """投稿本文から独自サムネイルを生成したか。"""
+        return self.thumbnail_status == "generated"
+
+    @property
     def has_thumbnail(self):
-        """サイズ検証を通過したサムネイルが存在するか。"""
-        return self.thumbnail_status in ("ok", "resized")
+        """検証を通過したサムネイルが存在するか。"""
+        return self.thumbnail_status in ("ok", "resized", "generated")
 
 
 # Dry-run実行中の結果（main()でサマリ集計するために使用）。
@@ -1809,6 +2748,7 @@ def print_dry_run_result(result):
     thumbnail_labels = {
         "ok": "valid (blob upload skipped)",
         "resized": "resized (blob upload skipped)",
+        "generated": "generated from post text (blob upload skipped)",
         "too_large": "skipped (exceeds size limit)",
         "failed": "download failed",
         "upload_failed": "not attempted (dry-run)",
@@ -1880,25 +2820,37 @@ def _post_to_bluesky(
         )
 
     # --------------------------------------------------------
-    # OGP
+    # カードメタデータ（twitter-cliの構造化データを優先）
     # --------------------------------------------------------
 
     ogp = get_ogp(
         x_post_url
     )
 
-    thumbnail_url = (
-        get_thumbnail_url(
-            post,
-            ogp
-        )
+    metadata = build_card_metadata(
+        post
+    )
+
+    log_event(
+        "card_metadata",
+        x_post_id=str(post.get("id") or ""),
+        url=x_post_url,
+        source="post",
+        ogp_valid=bool(ogp.get("valid")),
+        ogp_reason=ogp.get("reason") or "",
+        title=metadata.get("title") or "",
     )
 
     # --------------------------------------------------------
-    # OGPカード
-    # （Dry-runでもダウンロード・サイズ検証は行い、
+    # サムネイル選定・生成
+    # （Dry-runでもダウンロード・生成・サイズ検証は行い、
     #   blob uploadのみskipする）
     # --------------------------------------------------------
+
+    thumbnail = prepare_thumbnail(
+        post,
+        ogp,
+    )
 
     thumbnail_status_out = (
         [] if dry_run else None
@@ -1908,9 +2860,11 @@ def _post_to_bluesky(
         client,
         x_post_url,
         ogp,
-        thumbnail_url,
+        None,
         dry_run=dry_run,
         thumbnail_status_out=thumbnail_status_out,
+        metadata=metadata,
+        thumbnail=thumbnail,
     )
 
     # --------------------------------------------------------

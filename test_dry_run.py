@@ -12,6 +12,7 @@ Dry-runモードが「実際にBlueskyへ投稿せず、本番のseen stateも
 実際のBlueskyアカウント・X API・外部ネットワークには一切接しない。
 """
 
+import io
 import json
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -102,8 +104,18 @@ def seen_env(tmp_path, monkeypatch):
     return {"file": state_file, "saves": saves}
 
 
+def make_jpeg(width=400, height=300):
+    """テスト用の実JPEGを生成する。"""
+    image = Image.new("RGB", (width, height), color=(64, 96, 160))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=90)
+    return buffer.getvalue()
+
+
 def run_pipeline(post, seen, users, *, dry_run, ogp_image=None,
-                 thumb_content=b"x" * 100):
+                 thumb_content=None):
+    if thumb_content is None:
+        thumb_content = make_jpeg()
     """
     OGP取得をstubしてprocess_single_postを実行する。
 
@@ -123,7 +135,8 @@ def run_pipeline(post, seen, users, *, dry_run, ogp_image=None,
     thumb_response.raise_for_status.return_value = None
 
     with patch("x2b.get_ogp", return_value=ogp), \
-         patch("x2b.requests.get", return_value=thumb_response):
+         patch("x2b.requests.get", return_value=thumb_response), \
+         patch("x2b.generate_card_thumbnail", return_value=None):
         outcome = process_single_post(
             client, post, users, seen, dry_run=dry_run
         )
@@ -252,7 +265,7 @@ class TestDryRunThumbnailLocalValidation:
             users,
             dry_run=True,
             ogp_image="https://img.example/t.jpg",
-            thumb_content=b"a" * (BSKY_MAX_THUMBNAIL_BYTES - 1),
+            thumb_content=make_jpeg(),
         )
         # ダウンロードとサイズ検証は行われるがuploadはしない
         client.upload_blob.assert_not_called()
@@ -279,7 +292,8 @@ class TestDryRunThumbnailLocalValidation:
         response.raise_for_status.return_value = None
 
         with patch("x2b.get_ogp", return_value=ogp), \
-             patch("x2b.requests.get", return_value=response):
+             patch("x2b.requests.get", return_value=response), \
+             patch("x2b.generate_card_thumbnail", return_value=None):
             outcome = process_single_post(
                 client, make_post("111"), users, set(), dry_run=True
             )
@@ -306,7 +320,8 @@ class TestDryRunThumbnailLocalValidation:
              patch(
                  "x2b.requests.get",
                  side_effect=requests.ConnectionError("boom"),
-             ):
+             ), \
+             patch("x2b.generate_card_thumbnail", return_value=None):
             outcome = process_single_post(
                 client, make_post("111"), users, set(), dry_run=True
             )
@@ -732,19 +747,20 @@ class TestDryRunEndToEnd:
         ]
         monkeypatch.setattr(x2b, "get_x_posts", lambda: posts)
 
-        with patch("x2b.get_ogp", return_value=dict(OGP_STUB)):
+        with patch("x2b.get_ogp", return_value=dict(OGP_STUB)), \
+             patch("x2b.generate_card_thumbnail", return_value=None):
             x2b.main([])
 
         captured = capsys.readouterr()
         client = env["holder"]["client"]
 
-        # permanent(301)を含め、新規2件とも送信される
+        # 新規2件（300, 301）とも testuser として送信される
         assert client.send_post.call_count == 2
         assert "Posted:" in captured.out
         assert "Summary: Success: 2" in captured.out
         assert "DRY-RUN" not in captured.out
 
-        # seenは新規2件+恒久失敗1件で更新される
+        # seenは新規2件で更新される
         assert x2b.load_seen() == {"111", "222", "300", "301"}
         assert len(env["saves"]) >= 1
 

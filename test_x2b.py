@@ -7,6 +7,7 @@ x2b regression tests (Issue #2).
 実際のBlueskyアカウントには一切投稿しない。
 """
 
+import io
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -16,6 +17,7 @@ import pytest
 import requests
 from atproto import models
 from atproto_client.models.blob_ref import IpldLink
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -40,6 +42,21 @@ from x2b import (
 # ============================================================
 # ヘルパー
 # ============================================================
+
+def make_jpeg(width=400, height=300):
+    """テスト用の実JPEGを生成する。"""
+    image = Image.new("RGB", (width, height), color=(32, 96, 160))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=90)
+    return buffer.getvalue()
+
+
+def padded_jpeg(size):
+    """実JPEGを指定バイト数までゼロ詰めする（JPEGはEOI以降を無視する）。"""
+    content = make_jpeg()
+    assert len(content) <= size
+    return content + b"\x00" * (size - len(content))
+
 
 def fresh_user(name="Test User", screen_name="testuser"):
     """キャッシュヒットする（= twitter-cliを起動しない）ユーザーエントリ。"""
@@ -444,7 +461,7 @@ def run_create_embed(content=None, download_exc=None,
 class TestCreateExternalEmbedThumbnail:
 
     def test_below_limit_uploaded(self):
-        content = b"a" * (BSKY_MAX_THUMBNAIL_BYTES - 1)
+        content = padded_jpeg(BSKY_MAX_THUMBNAIL_BYTES - 1)
         client, embed = run_create_embed(content)
 
         client.upload_blob.assert_called_once_with(content)
@@ -453,7 +470,7 @@ class TestCreateExternalEmbedThumbnail:
 
     def test_at_limit_is_accepted(self):
         # Blueskyの上限は1,000,000バイトちょうどまで許容（>で比較）
-        content = b"a" * BSKY_MAX_THUMBNAIL_BYTES
+        content = padded_jpeg(BSKY_MAX_THUMBNAIL_BYTES)
         client, embed = run_create_embed(content)
 
         client.upload_blob.assert_called_once_with(content)
@@ -529,7 +546,8 @@ class TestPostToBlueskyValidationOrder:
         client = MagicMock()
         ogp = {"title": "T", "description": "D", "image": None}
 
-        with patch("x2b.get_ogp", return_value=ogp):
+        with patch("x2b.get_ogp", return_value=ogp), \
+             patch("x2b.generate_card_thumbnail", return_value=None):
             response = _post_to_bluesky(
                 client,
                 make_post(text="hi there"),
@@ -558,7 +576,8 @@ class TestPostToBlueskyValidationOrder:
         oversized.raise_for_status.return_value = None
 
         with patch("x2b.get_ogp", return_value=ogp), \
-             patch("x2b.requests.get", return_value=oversized):
+             patch("x2b.requests.get", return_value=oversized), \
+             patch("x2b.generate_card_thumbnail", return_value=None):
             response = _post_to_bluesky(
                 client,
                 make_post(text="hello"),
@@ -696,7 +715,8 @@ class TestSeenState:
         oversized.raise_for_status.return_value = None
 
         with patch("x2b.get_ogp", return_value=ogp), \
-             patch("x2b.requests.get", return_value=oversized):
+             patch("x2b.requests.get", return_value=oversized), \
+             patch("x2b.generate_card_thumbnail", return_value=None):
             response = _post_to_bluesky(
                 client,
                 make_post(post_id="333444555"),
