@@ -78,6 +78,9 @@ MEDIA_RETRIES = 2
 MEDIA_RETRY_BASE_DELAY = 1.0
 MEDIA_RETRY_MAX_DELAY = 10.0
 
+# OGP取得の上限（巨大HTMLを読み切らない）
+OGP_MAX_BYTES = 2_000_000
+
 # OGP/カードの表示制限（Bluesky external embedは長大な文字列を想定しない）
 CARD_TITLE_MAX_GRAPHEMES = 120
 CARD_DESCRIPTION_MAX_GRAPHEMES = 300
@@ -939,6 +942,15 @@ def _meta_content(soup, name):
     return (tag.get("content") or "").strip()
 
 
+def _first_meta(soup, names):
+    """og:* → twitter:* → 汎用name の順で最初の非空メタ数据を返す。"""
+    for name in names:
+        value = _meta_content(soup, name)
+        if value:
+            return value
+    return ""
+
+
 def _post_id_from_url(url):
     match = re.search(r"/status(?:es)?/(\d+)", url or "")
     return match.group(1) if match else None
@@ -999,6 +1011,7 @@ def get_ogp(url):
             url,
             purpose="ogp",
             timeout=(MEDIA_CONNECT_TIMEOUT, 15),
+            stream=True,
         )
 
         status = response.status_code
@@ -1010,18 +1023,31 @@ def get_ogp(url):
 
         response.raise_for_status()
 
-        soup = BeautifulSoup(response.text, "html.parser")
+        body, read_status = _read_limited_body(response, OGP_MAX_BYTES)
+        response.close()
 
-        title = _meta_content(soup, "og:title")
-        description = _meta_content(soup, "og:description")
-        image = _meta_content(soup, "og:image")
-        og_url = _meta_content(soup, "og:url")
+        if body is None:
+            raise ValueError(f"OGP body unavailable: {read_status}")
+
+        encoding = getattr(response, "encoding", None)
+        if not isinstance(encoding, str) or not encoding:
+            encoding = "utf-8"
+
+        soup = BeautifulSoup(
+            body.decode(encoding, errors="replace"),
+            "html.parser",
+        )
+
+        title = _first_meta(soup, ("og:title", "twitter:title"))
+        description = _first_meta(
+            soup,
+            ("og:description", "twitter:description", "description"),
+        )
+        image = _first_meta(soup, ("og:image", "twitter:image"))
+        og_url = _first_meta(soup, ("og:url",))
 
         if not title and soup.title:
             title = soup.title.get_text(strip=True)
-
-        if not description:
-            description = _meta_content(soup, "description")
 
         ogp = {
             "title": title,
@@ -1460,6 +1486,8 @@ def download_thumbnail(thumbnail_url, *, allow_profile_icon=False):
         )
         return None, "failed"
 
+    response = None
+
     try:
         response = http_get_with_retry(
             thumbnail_url,
@@ -1471,6 +1499,8 @@ def download_thumbnail(thumbnail_url, *, allow_profile_icon=False):
         response.raise_for_status()
 
     except requests.RequestException as e:
+        if response is not None:
+            response.close()
         log_event(
             "thumbnail_fetch_failed",
             url=thumbnail_url,
@@ -1504,19 +1534,34 @@ def download_thumbnail(thumbnail_url, *, allow_profile_icon=False):
         return None, "failed"
 
     content_type = _response_content_type(response)
-    if content_type.lower().startswith("text/html"):
+    lowered_type = content_type.lower()
+    if (
+        lowered_type.startswith("text/")
+        or "json" in lowered_type
+        or "xml" in lowered_type
+    ):
         log_event(
             "thumbnail_rejected",
             url=thumbnail_url,
             content_type=content_type,
-            reason="html_response",
+            reason="non_image_response",
         )
+        response.close()
         return None, "failed"
 
-    content, read_status = _read_limited_body(
-        response,
-        MEDIA_MAX_BYTES,
-    )
+    try:
+        content, read_status = _read_limited_body(
+            response,
+            MEDIA_MAX_BYTES,
+        )
+    except requests.RequestException as e:
+        response.close()
+        log_event(
+            "thumbnail_read_failed",
+            url=thumbnail_url,
+            error=format_error_for_log(e),
+        )
+        return None, "failed"
 
     response.close()
 
@@ -2201,6 +2246,16 @@ def _is_known_permanent_payload_error(error_id, message):
     return False
 
 
+_URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>]+")
+
+
+def _redact_urls_in_text(text):
+    return _URL_IN_TEXT.sub(
+        lambda match: redact_url(match.group(0)),
+        str(text),
+    )
+
+
 def format_error_for_log(e):
     """
     例外を調査可能な1行ログへ整形する。
@@ -2226,10 +2281,10 @@ def format_error_for_log(e):
         if message:
             parts.append(f"api_message={str(message)[:200]}")
     else:
-        detail = str(e).strip()
+        detail = _redact_urls_in_text(e).strip()
 
         if detail:
-            parts.append(str(e)[:200])
+            parts.append(detail[:200])
 
     return " | ".join(parts)
 

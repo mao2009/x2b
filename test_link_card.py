@@ -746,3 +746,84 @@ class TestGenericTitleNeverUsed:
             result = prepare_thumbnail(post, ogp)
 
         assert result.kind == "ogp_card"
+
+
+# ============================================================
+# 追加の異常系（レビュー指摘 F2/F4/F6/F10）
+# ============================================================
+
+class TestAdditionalEdgeCases:
+
+    def test_mid_stream_error_does_not_raise(self):
+        response = make_response(b"")
+
+        def broken_iter(*_args, **_kwargs):
+            raise requests.exceptions.ChunkedEncodingError("broken stream")
+
+        response.iter_content = broken_iter
+
+        with patch("x2b.requests.get", return_value=response):
+            content, status = download_thumbnail("https://img.example/x.jpg")
+
+        assert content is None
+        assert status == "failed"
+
+    def test_pixel_limit_rejected(self, monkeypatch):
+        monkeypatch.setattr(x2b, "MEDIA_MAX_PIXELS", 100)
+        response = make_response(make_jpeg(20, 20))
+
+        with patch("x2b.requests.get", return_value=response):
+            content, status = download_thumbnail("https://img.example/x.jpg")
+
+        assert content is None
+        assert status == "failed"
+
+    def test_dimension_limit_rejected(self, monkeypatch):
+        monkeypatch.setattr(x2b, "MEDIA_MAX_DIMENSION", 50)
+        response = make_response(make_jpeg(100, 10))
+
+        with patch("x2b.requests.get", return_value=response):
+            content, status = download_thumbnail("https://img.example/x.jpg")
+
+        assert content is None
+        assert status == "failed"
+
+    def test_json_content_type_rejected(self):
+        response = make_response(
+            make_jpeg(),
+            headers={"Content-Type": "application/json"},
+        )
+
+        with patch("x2b.requests.get", return_value=response):
+            content, status = download_thumbnail("https://img.example/x.jpg")
+
+        assert content is None
+        assert status == "failed"
+
+    def test_error_log_redacts_url_query(self):
+        error = requests.HTTPError(
+            "404 Client Error for url: "
+            "https://cdn.example/x.jpg?X-Amz-Signature=SECRET&token=TOKEN"
+        )
+        message = x2b.format_error_for_log(error)
+        assert "SECRET" not in message
+        assert "TOKEN" not in message
+
+    def test_twitter_image_used_when_og_missing(self):
+        html = b"""
+        <html><head>
+        <meta name="twitter:title" content="Author on X">
+        <meta name="twitter:description" content="body">
+        <meta name="twitter:image" content="https://pbs.twimg.com/media/x.jpg">
+        </head></html>
+        """
+        response = make_response(
+            html,
+            headers={"Content-Type": "text/html"},
+            url="https://x.com/a/status/1",
+        )
+        with patch("x2b.requests.get", return_value=response):
+            ogp = get_ogp("https://x.com/a/status/1")
+
+        assert ogp["valid"] is True
+        assert ogp["image"] == "https://pbs.twimg.com/media/x.jpg"
