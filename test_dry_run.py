@@ -754,13 +754,13 @@ class TestDryRunEndToEnd:
         captured = capsys.readouterr()
         client = env["holder"]["client"]
 
-        # permanent(301)を含め、新規2件とも送信される
+        # 新規2件（300, 301）とも testuser として送信される
         assert client.send_post.call_count == 2
         assert "Posted:" in captured.out
         assert "Summary: Success: 2" in captured.out
         assert "DRY-RUN" not in captured.out
 
-        # seenは新規2件+恒久失敗1件で更新される
+        # seenは新規2件で更新される
         assert x2b.load_seen() == {"111", "222", "300", "301"}
         assert len(env["saves"]) >= 1
 

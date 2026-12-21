@@ -827,3 +827,29 @@ class TestAdditionalEdgeCases:
 
         assert ogp["valid"] is True
         assert ogp["image"] == "https://pbs.twimg.com/media/x.jpg"
+
+    def test_empty_consumed_stream_does_not_raise(self):
+        response = make_response(b"")
+        response._content = False
+        response._content_consumed = True
+
+        with patch("x2b.requests.get", return_value=response):
+            content, status = download_thumbnail("https://img.example/x.jpg")
+
+        assert content is None
+        assert status == "failed"
+
+    def test_ogp_body_limit_and_close(self):
+        response = make_response(
+            b"x" * (x2b.OGP_MAX_BYTES + 1),
+            headers={"Content-Type": "text/html"},
+            url="https://x.com/a/status/1",
+        )
+        response.close = MagicMock()
+
+        with patch("x2b.requests.get", return_value=response):
+            ogp = get_ogp("https://x.com/a/status/1")
+
+        assert ogp["valid"] is False
+        assert ogp["reason"] == "request_failed"
+        response.close.assert_called()

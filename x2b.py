@@ -1006,6 +1006,8 @@ def get_ogp(url):
         "reason": "request_failed",
     }
 
+    response = None
+
     try:
         response = http_get_with_retry(
             url,
@@ -1034,8 +1036,9 @@ def get_ogp(url):
             encoding = "utf-8"
 
         soup = BeautifulSoup(
-            body.decode(encoding, errors="replace"),
+            body,
             "html.parser",
+            from_encoding=encoding,
         )
 
         title = _first_meta(soup, ("og:title", "twitter:title"))
@@ -1077,6 +1080,8 @@ def get_ogp(url):
         return ogp
 
     except Exception as e:  # noqa: BLE001 - 解析失敗は投稿を止めない
+        if response is not None:
+            response.close()
         log_event(
             "ogp_failed",
             url=url,
@@ -1399,15 +1404,27 @@ def _read_limited_body(response, max_bytes):
         if total == 0:
             # streaming非対応のダブル（テスト等）や空ストリームでは
             # 既に読み込み済みの .content を利用する。
-            content = getattr(response, "content", None)
+            # 実Responseで既にconsume済みの場合は RuntimeError になるため、
+            # 空ボディとして扱う。
+            try:
+                content = getattr(response, "content", None)
+            except RuntimeError:
+                return b"", "ok"
+
             if isinstance(content, (bytes, bytearray)):
                 if len(content) > max_bytes:
                     return None, "too_large"
                 return bytes(content), "ok"
 
         return b"".join(chunks), "ok"
+    except RuntimeError:
+        # 既にconsume済みのストリーム等。空ボディとして安全に扱う。
+        return b"", "ok"
     except TypeError:
-        content = getattr(response, "content", None)
+        try:
+            content = getattr(response, "content", None)
+        except RuntimeError:
+            return b"", "ok"
         if not isinstance(content, (bytes, bytearray)):
             return None, "invalid_body"
         if len(content) > max_bytes:
@@ -1515,6 +1532,7 @@ def download_thumbnail(thumbnail_url, *, allow_profile_icon=False):
         redirect_count = 0
 
     if redirect_count > MEDIA_MAX_REDIRECTS:
+        response.close()
         log_event(
             "thumbnail_rejected",
             url=thumbnail_url,
@@ -1525,6 +1543,7 @@ def download_thumbnail(thumbnail_url, *, allow_profile_icon=False):
 
     final_url = _response_final_url(response)
     if final_url and not is_safe_remote_url(final_url):
+        response.close()
         log_event(
             "thumbnail_rejected",
             url=thumbnail_url,
