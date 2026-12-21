@@ -132,7 +132,8 @@ class TestBuildCardMetadata:
         metadata = build_card_metadata(
             {"id": "1", "text": "", "author": {}}
         )
-        assert metadata["title"] == "X"
+        assert metadata["title"] not in x2b.GENERIC_OGP_TITLES
+        assert metadata["title"] == "X post"
         assert metadata["description"] == ""
 
     def test_long_body_truncated(self):
@@ -396,6 +397,8 @@ class TestMediaValidation:
             "http://127.0.0.1/x.jpg",
             "http://10.0.0.1/x.jpg",
             "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/x.jpg",
+            "http://[::ffff:127.0.0.1]/x.jpg",
             "https://user:pass@example.com/x.jpg",
         ],
     )
@@ -722,6 +725,19 @@ class TestRedirects:
 
 class TestGenericTitleNeverUsed:
 
+    def test_metadata_title_x_is_replaced_by_url(self):
+        client = MagicMock()
+
+        embed = create_external_embed(
+            client,
+            "https://x.com/a/status/1",
+            {"title": "X", "description": ""},
+            None,
+            metadata={"title": "X", "description": "body"},
+        )
+
+        assert embed.external.title == "https://x.com/a/status/1"
+
     def test_legacy_embed_does_not_use_x_title(self):
         client = MagicMock()
 
@@ -873,3 +889,48 @@ class TestAdditionalEdgeCases:
             ogp = get_ogp("https://x.com/a/status/1")
 
         assert ogp["title"] == "日本語タイトル"
+
+
+    @pytest.mark.parametrize(
+        "content_type, expected",
+        [
+            ("text/html; charset=utf-8", "utf-8"),
+            ("text/html; charset=UTF-8", "UTF-8"),
+            ('text/html; charset="shift_jis"', "shift_jis"),
+            ("text/html", None),
+            ("text/html; charset=", None),
+            ("application/json; charset=utf-16", "utf-16"),
+        ],
+    )
+    def test_declared_charset_parsing(self, content_type, expected):
+        assert x2b._declared_charset(content_type) == expected
+
+    def test_header_charset_wins_over_meta(self):
+        html = (
+            '<html><head><meta charset="utf-8">'
+            '<meta property="og:title" content="Café">'
+            '<meta property="og:description" content="desc">'
+            '</head></html>'
+        ).encode("latin-1")
+        response = make_response(
+            html,
+            headers={"Content-Type": "text/html; charset=iso-8859-1"},
+            url="https://x.com/a/status/1",
+        )
+
+        with patch("x2b.requests.get", return_value=response):
+            ogp = get_ogp("https://x.com/a/status/1")
+
+        assert ogp["title"] == "Café"
+
+    def test_invalid_charset_falls_back_safely(self):
+        response = make_response(
+            b"<html><head><title>X</title></head></html>",
+            headers={"Content-Type": "text/html; charset=no-such-codec"},
+            url="https://x.com/a/status/1",
+        )
+
+        with patch("x2b.requests.get", return_value=response):
+            ogp = get_ogp("https://x.com/a/status/1")
+
+        assert ogp["valid"] is False

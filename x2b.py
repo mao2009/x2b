@@ -1670,16 +1670,18 @@ def build_card_metadata(post):
     """
     author = post.get("author") or {}
 
-    name = (
-        author.get("name")
-        or author.get("screenName")
-        or "X"
-    ).strip()
+    name = (author.get("name") or "").strip()
     screen_name = (author.get("screenName") or "").strip()
 
-    title = f"{name} (@{screen_name})" if screen_name else name
+    if screen_name and name and name.lower() != screen_name.lower():
+        title = f"{name} (@{screen_name})"
+    elif screen_name:
+        title = f"@{screen_name}"
+    else:
+        title = name or "X post"
+
     title = truncate_text_to_graphemes(
-        title or "X post",
+        title,
         CARD_TITLE_MAX_GRAPHEMES,
     )
 
@@ -1915,6 +1917,8 @@ def create_external_embed(
 
     if metadata is not None:
         title = metadata.get("title") or url
+        if title.strip().lower() in GENERIC_OGP_TITLES:
+            title = url
         description = metadata.get("description") or ""
     else:
         title = ogp.get("title") or url
