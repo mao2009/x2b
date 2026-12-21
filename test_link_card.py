@@ -853,3 +853,23 @@ class TestAdditionalEdgeCases:
         assert ogp["valid"] is False
         assert ogp["reason"] == "request_failed"
         response.close.assert_called()
+
+    def test_ogp_uses_meta_charset_over_default_latin1(self):
+        html = (
+            '<html><head><meta charset="utf-8">'
+            '<meta property="og:title" content="日本語タイトル">'
+            '<meta property="og:description" content="説明">'
+            '</head></html>'
+        ).encode("utf-8")
+        response = make_response(
+            html,
+            headers={"Content-Type": "text/html"},
+            url="https://x.com/a/status/1",
+        )
+        # requestsはcharset指定なしのtext/*にISO-8859-1を既定値として入れる
+        response.encoding = "ISO-8859-1"
+
+        with patch("x2b.requests.get", return_value=response):
+            ogp = get_ogp("https://x.com/a/status/1")
+
+        assert ogp["title"] == "日本語タイトル"

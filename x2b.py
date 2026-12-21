@@ -942,6 +942,16 @@ def _meta_content(soup, name):
     return (tag.get("content") or "").strip()
 
 
+def _declared_charset(content_type):
+    """Content-Typeヘッダに明示されたcharsetだけを返す。"""
+    match = re.search(
+        r"charset=[\"']?([A-Za-z0-9._-]+)",
+        content_type or "",
+        re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
 def _first_meta(soup, names):
     """og:* → twitter:* → 汎用name の順で最初の非空メタ数据を返す。"""
     for name in names:
@@ -1031,14 +1041,13 @@ def get_ogp(url):
         if body is None:
             raise ValueError(f"OGP body unavailable: {read_status}")
 
-        encoding = getattr(response, "encoding", None)
-        if not isinstance(encoding, str) or not encoding:
-            encoding = "utf-8"
-
+        # ヘッダが明示したcharsetのみをヒントにする。
+        # requestsの既定ISO-8859-1を渡すと<meta charset>より優先され、
+        # UTF-8ページが文字化けするため。
         soup = BeautifulSoup(
             body,
             "html.parser",
-            from_encoding=encoding,
+            from_encoding=_declared_charset(content_type),
         )
 
         title = _first_meta(soup, ("og:title", "twitter:title"))
