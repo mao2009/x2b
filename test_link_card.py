@@ -876,7 +876,7 @@ class TestAdditionalEdgeCases:
             '<meta property="og:title" content="日本語タイトル">'
             '<meta property="og:description" content="説明">'
             '</head></html>'
-        ).encode("utf-8")
+        ).encode()
         response = make_response(
             html,
             headers={"Content-Type": "text/html"},
