@@ -221,7 +221,8 @@ class TestPipelineSingleFetch:
         with patch(
             "x2b.subprocess.run", return_value=make_cli_result(posts)
         ) as mock_run, \
-             patch("x2b.get_ogp", return_value=dict(OGP_STUB)):
+             patch("x2b.get_ogp", return_value=dict(OGP_STUB)), \
+             patch("x2b.generate_card_thumbnail", return_value=None):
             x2b.main([])
 
         captured = capsys.readouterr()

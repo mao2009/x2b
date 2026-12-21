@@ -536,7 +536,8 @@ class TestOversizedImagePostPipeline:
         response.raise_for_status.return_value = None
 
         with patch("x2b.get_ogp", return_value=ogp), \
-             patch("x2b.requests.get", return_value=response):
+             patch("x2b.requests.get", return_value=response), \
+             patch("x2b.generate_card_thumbnail", return_value=None):
             from x2b import _post_to_bluesky
             result = _post_to_bluesky(
                 client, post, users
@@ -590,12 +591,13 @@ class TestOversizedImagePostPipeline:
         uploaded = client.upload_blob.call_args[0][0]
         assert uploaded == normal_image
 
-    def test_text_only_post_no_image_unchanged(self):
-        """画像なしのtext-only投稿は従来通り動作する。"""
+    def test_text_only_post_gets_generated_thumbnail(self):
+        """画像なしのtext-only投稿には独自サムネイルが生成される。"""
         client = MagicMock()
         client.send_post.return_value = MagicMock(
             uri="at://did:plc:ok/post"
         )
+        client.upload_blob.return_value = make_upload_response(b"\x00" * 100)
 
         users = self._make_users()
         post = self._make_post()
@@ -610,7 +612,10 @@ class TestOversizedImagePostPipeline:
 
         assert result is client.send_post.return_value
         client.send_post.assert_called_once()
-        client.upload_blob.assert_not_called()
+        client.upload_blob.assert_called_once()
+
+        embed = client.send_post.call_args.kwargs["embed"]
+        assert embed.external.thumb is not None
 
     def test_media_failure_does_not_lose_post(self):
         """
@@ -637,7 +642,8 @@ class TestOversizedImagePostPipeline:
              patch(
                  "x2b.requests.get",
                  side_effect=req_lib.ConnectionError("network error"),
-             ):
+             ), \
+             patch("x2b.generate_card_thumbnail", return_value=None):
             from x2b import _post_to_bluesky
             result = _post_to_bluesky(
                 client, post, users
